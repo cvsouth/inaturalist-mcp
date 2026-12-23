@@ -1,457 +1,363 @@
-"""Tests for the iNaturalist MCP server.
+"""Calls the tools as an MCP client does, with iNaturalist's answers faked at the HTTP layer."""
 
-Uses mocked HTTP responses to avoid hitting the real API during tests.
-"""
+import json
+from functools import partial
+from typing import Any
 
-from unittest.mock import AsyncMock, patch
-
+import httpx2
 import pytest
+from mcp import Client
+from mcp.types import CallToolResult
 
-from inaturalist_mcp.server import (
-    _format_observation,
-    _format_place,
-    _format_species_count,
-    _format_taxon,
-    get_nearby_places,
-    get_similar_species,
-    get_species_counts,
-    get_taxon,
-    inaturalist_search,
-    search_observations,
-    search_places,
-    search_projects,
-    search_taxa,
-)
+from inaturalist_mcp import server
+from inaturalist_mcp.client import INaturalist
 
-# ---- Fixtures ----
+pytestmark = pytest.mark.anyio
 
-MOCK_OBSERVATION = {
-    "id": 12345,
-    "taxon": {
-        "name": "Ornithorhynchus anatinus",
-        "preferred_common_name": "Platypus",
-    },
-    "user": {"login": "naturelover"},
-    "observed_on_details": {"date": "2025-03-15"},
-    "place_guess": "Melbourne, Australia",
-    "quality_grade": "research",
-    "photos": [{"url": "https://example.com/photo/square.jpg"}],
-}
-
-MOCK_TAXON = {
+PLATYPUS = {
     "id": 43236,
     "name": "Ornithorhynchus anatinus",
     "preferred_common_name": "Platypus",
     "rank": "species",
-    "observations_count": 4000,
-    "ancestors": [
-        {"name": "Mammalia", "preferred_common_name": "Mammals"},
-        {"name": "Monotremata", "preferred_common_name": "Monotremes"},
-    ],
-    "conservation_status": {"status_name": "Least Concern"},
-    "wikipedia_summary": "The platypus is a <b>semiaquatic</b> mammal.",
-    "default_photo": {"medium_url": "https://example.com/platypus.jpg"},
+    "observations_count": 5531,
+    "default_photo": {"medium_url": "https://example.com/platypus/medium.jpg"},
 }
-
-MOCK_PLACE = {
-    "id": 10211,
-    "name": "Yellowstone National Park",
-    "display_name": "Yellowstone National Park, US, WY",
-    "admin_level": 100,
+TASMANIA = {
+    "id": 6829,
+    "display_name": "Tasmania, AU",
     "bounding_box_geojson": {
-        "coordinates": [
-            [[-111.16, 44.13], [-109.82, 44.13], [-109.82, 45.11], [-111.16, 45.11], [-111.16, 44.13]]
-        ]
+        "type": "Polygon",
+        "coordinates": [[[143.8, -43.7], [143.8, -39.2], [148.5, -39.2], [148.5, -43.7]]],
     },
 }
-
-
-def mock_api(return_value):
-    """Decorator to mock _api_get with a fixed return value."""
-    return patch("inaturalist_mcp.server._api_get", new_callable=AsyncMock, return_value=return_value)
-
-
-# ---- Unit tests for formatters ----
-
-
-def test_format_observation():
-    result = _format_observation(MOCK_OBSERVATION)
-    assert "Platypus" in result
-    assert "Ornithorhynchus anatinus" in result
-    assert "naturelover" in result
-    assert "2025-03-15" in result
-    assert "Melbourne" in result
-    assert "research" in result
-    assert "https://www.inaturalist.org/observations/12345" in result
-    assert "medium" in result  # photo URL upgraded from square
-
-
-def test_format_observation_no_photos():
-    obs = {**MOCK_OBSERVATION, "photos": []}
-    result = _format_observation(obs)
-    assert "Photo:" not in result
-
-
-def test_format_observation_missing_taxon():
-    obs = {**MOCK_OBSERVATION, "taxon": None}
-    result = _format_observation(obs)
-    assert "Unknown" in result
-
-
-def test_format_species_count():
-    item = {"taxon": MOCK_TAXON, "count": 150}
-    result = _format_species_count(item)
-    assert "Platypus" in result
-    assert "150 observations" in result
-    assert "platypus.jpg" in result
-
-
-def test_format_taxon_basic():
-    result = _format_taxon(MOCK_TAXON)
-    assert "Platypus" in result
-    assert "species" in result
-    assert "43236" in result
-
-
-def test_format_taxon_detailed():
-    result = _format_taxon(MOCK_TAXON, detailed=True)
-    assert "Mammals" in result
-    assert "Monotremes" in result
-    assert "Least Concern" in result
-    assert "semiaquatic" in result
-    assert "<b>" not in result  # HTML stripped
-    assert "platypus.jpg" in result
-
-
-def test_format_place():
-    result = _format_place(MOCK_PLACE)
-    assert "Yellowstone National Park, US, WY" in result
-    assert "10211" in result
-    assert "admin level 100" in result
-    assert "44.13" in result
-
-
-def test_format_place_minimal():
-    result = _format_place({"id": 1, "name": "Test"})
-    assert "Test" in result
-    assert "1" in result
-
-
-# ---- Integration tests with mocked _api_get ----
-
-
-@pytest.mark.asyncio
-async def test_search_observations_by_coords():
-    with mock_api({"total_results": 1, "results": [MOCK_OBSERVATION]}):
-        result = await search_observations(lat=-33.86, lng=151.21, radius=10)
-    assert "Platypus" in result
-    assert "1 observations" in result
-
-
-@pytest.mark.asyncio
-async def test_search_observations_no_results():
-    with mock_api({"total_results": 0, "results": []}):
-        result = await search_observations(lat=0, lng=0)
-    assert "No observations found" in result
-
-
-@pytest.mark.asyncio
-async def test_search_observations_place_name():
-    """Test that place_name resolves to place_id then searches."""
-    call_count = 0
-
-    async def side_effect(path, params=None):
-        nonlocal call_count
-        call_count += 1
-        if "/places/autocomplete" in path:
-            return {"results": [{"id": 6803}]}
-        return {"total_results": 1, "results": [MOCK_OBSERVATION]}
-
-    with patch("inaturalist_mcp.server._api_get", side_effect=side_effect):
-        result = await search_observations(place_name="New Zealand")
-    assert "Platypus" in result
-    assert call_count == 2  # place resolve + observation search
-
-
-@pytest.mark.asyncio
-async def test_search_observations_place_not_found():
-    with mock_api({"results": []}):
-        result = await search_observations(place_name="Nonexistentplace")
-    assert "Could not find a place" in result
-
-
-@pytest.mark.asyncio
-async def test_search_observations_rate_limited():
-    with mock_api({"error": "Rate limited by iNaturalist. Please wait a moment and try again."}):
-        result = await search_observations(lat=0, lng=0)
-    assert "Rate limited" in result
-
-
-@pytest.mark.asyncio
-async def test_search_observations_taxon_name():
-    """Test that taxon_name resolves to taxon_id then searches."""
-    async def side_effect(path, params=None):
-        if "/taxa/autocomplete" in path:
-            return {"results": [{"id": 43236}]}
-        return {"total_results": 1, "results": [MOCK_OBSERVATION]}
-
-    with patch("inaturalist_mcp.server._api_get", side_effect=side_effect):
-        result = await search_observations(taxon_name="Platypus")
-    assert "Platypus" in result
-
-
-@pytest.mark.asyncio
-async def test_search_observations_with_dates():
-    with mock_api({"total_results": 1, "results": [MOCK_OBSERVATION]}) as mock:
-        await search_observations(lat=0, lng=0, d1="2025-01-01", d2="2025-12-31")
-    call_args = mock.call_args
-    params = call_args[0][1] if len(call_args[0]) > 1 else call_args[1].get("params", {})
-    assert params.get("d1") == "2025-01-01"
-    assert params.get("d2") == "2025-12-31"
-
-
-@pytest.mark.asyncio
-async def test_get_species_counts():
-    with mock_api({
-        "total_results": 2,
-        "results": [
-            {"taxon": MOCK_TAXON, "count": 500},
-            {"taxon": {**MOCK_TAXON, "preferred_common_name": "Echidna", "name": "Tachyglossus"}, "count": 200},
-        ],
-    }):
-        result = await get_species_counts(lat=-33.86, lng=151.21, iconic_taxa="Mammalia")
-    assert "2 species" in result
-    assert "500" in result
-
-
-@pytest.mark.asyncio
-async def test_get_species_counts_no_results():
-    with mock_api({"total_results": 0, "results": []}):
-        result = await get_species_counts(place_id=99999)
-    assert "No species found" in result
-
-
-@pytest.mark.asyncio
-async def test_search_taxa():
-    with mock_api({"results": [MOCK_TAXON]}):
-        result = await search_taxa(q="platypus")
-    assert "Platypus" in result
-    assert "43236" in result
-
-
-@pytest.mark.asyncio
-async def test_search_taxa_no_results():
-    with mock_api({"results": []}):
-        result = await search_taxa(q="xyznonexistent")
-    assert "No taxa found" in result
-
-
-@pytest.mark.asyncio
-async def test_get_taxon():
-    with mock_api({"results": [MOCK_TAXON]}):
-        result = await get_taxon(taxon_id=43236)
-    assert "Platypus" in result
-    assert "Least Concern" in result
-    assert "semiaquatic" in result
-
-
-@pytest.mark.asyncio
-async def test_get_taxon_not_found():
-    with mock_api({"results": []}):
-        result = await get_taxon(taxon_id=999999999)
-    assert "No taxon found" in result
-
-
-@pytest.mark.asyncio
-async def test_search_places():
-    with mock_api({"results": [MOCK_PLACE]}):
-        result = await search_places(q="Yellowstone")
-    assert "Yellowstone" in result
-    assert "10211" in result
-
-
-@pytest.mark.asyncio
-async def test_search_places_no_results():
-    with mock_api({"results": []}):
-        result = await search_places(q="xyznonexistent")
-    assert "No places found" in result
-
-
-@pytest.mark.asyncio
-async def test_get_nearby_places():
-    with mock_api({"results": {"standard": [MOCK_PLACE], "community": []}}):
-        result = await get_nearby_places(lat=44.46, lng=-110.83)
-    assert "Standard places" in result
-    assert "Yellowstone" in result
-
-
-@pytest.mark.asyncio
-async def test_get_nearby_places_empty():
-    with mock_api({"results": {"standard": [], "community": []}}):
-        result = await get_nearby_places(lat=0, lng=0)
-    assert "No places found" in result
-
-
-@pytest.mark.asyncio
-async def test_search_projects():
-    with mock_api({
-        "total_results": 1,
-        "results": [{
-            "id": 100,
-            "title": "Sydney Birds",
-            "slug": "sydney-birds",
-            "description": "Tracking birds in Sydney",
-            "observations_count": 1500,
-            "members_count": 42,
-        }],
-    }):
-        result = await search_projects(q="birds Sydney")
-    assert "Sydney Birds" in result
-    assert "inaturalist.org/projects/sydney-birds" in result
-    assert "1500 observations" in result
-    assert "42 members" in result
-
-
-@pytest.mark.asyncio
-async def test_search_projects_no_results():
-    with mock_api({"total_results": 0, "results": []}):
-        result = await search_projects(q="xyznonexistent")
-    assert "No projects found" in result
-
-
-@pytest.mark.asyncio
-async def test_get_similar_species():
-    with mock_api({"results": [{"taxon": MOCK_TAXON, "count": 50}]}):
-        result = await get_similar_species(taxon_id=43236)
-    assert "Platypus" in result
-    assert "50 observations" in result
-
-
-@pytest.mark.asyncio
-async def test_get_similar_species_no_results():
-    with mock_api({"results": []}):
-        result = await get_similar_species(taxon_id=999999)
-    assert "No similar species" in result
-
-
-@pytest.mark.asyncio
-async def test_inaturalist_search():
-    with mock_api({
-        "total_results": 2,
-        "results": [
-            {"type": "Taxon", "record": MOCK_TAXON},
-            {"type": "Place", "record": MOCK_PLACE},
-        ],
-    }):
-        result = await inaturalist_search(q="platypus")
-    assert "[Taxon]" in result
-    assert "[Place]" in result
-    assert "Platypus" in result
-    assert "Yellowstone" in result
-
-
-@pytest.mark.asyncio
-async def test_inaturalist_search_user_type():
-    with mock_api({
-        "total_results": 1,
-        "results": [
-            {"type": "User", "record": {"login": "testuser", "name": "Test User", "observations_count": 500}},
-        ],
-    }):
-        result = await inaturalist_search(q="testuser")
-    assert "[User]" in result
-    assert "@testuser" in result
-    assert "500 observations" in result
-
-
-@pytest.mark.asyncio
-async def test_inaturalist_search_no_results():
-    with mock_api({"total_results": 0, "results": []}):
-        result = await inaturalist_search(q="xyznonexistent")
-    assert "No results found" in result
-
-
-# ---- Error handling tests ----
-
-
-@pytest.mark.asyncio
-async def test_api_http_error():
-    """HTTP errors should return friendly messages, not tracebacks."""
-    with mock_api({"error": "iNaturalist API error: 500"}):
-        result = await search_taxa(q="test")
-    assert "API error" in result
-
-
-@pytest.mark.asyncio
-async def test_api_network_error():
-    """Network errors should return friendly messages."""
-    with mock_api({"error": "Network error connecting to iNaturalist: connection refused"}):
-        result = await search_places(q="test")
-    assert "Network error" in result
-
-
-# ---- Edge case tests ----
-
-
-def test_format_observation_null_observed_on_details():
-    """observed_on_details can be explicitly None."""
-    obs = {**MOCK_OBSERVATION, "observed_on_details": None, "observed_on": "2025-06-01"}
-    result = _format_observation(obs)
-    assert "2025-06-01" in result
-
-
-def test_format_project_html_in_description():
-    """HTML should be stripped before truncation to avoid broken tags."""
-    from inaturalist_mcp.server import _format_project
-    proj = {
-        "id": 1,
-        "title": "Test",
-        "slug": "test",
-        "description": "<p>" + "a" * 300 + "</p>",
+OBSERVATION = {
+    "id": 12345,
+    "taxon": PLATYPUS,
+    "user": {"login": "naturelover"},
+    "observed_on": "2026-03-15",
+    "place_guess": "Hobart",
+    "location": "-42.89,147.29",
+    "quality_grade": "research",
+    "photos": [{"url": "https://example.com/photos/1/square.jpg"}],
+}
+
+
+def page(*results: Any, total: int | None = None) -> dict[str, Any]:
+    return {"total_results": len(results) if total is None else total, "results": list(results)}
+
+
+class FakeAPI:
+    """Answers each path with what `answers` holds for it, and keeps the requests."""
+
+    def __init__(self) -> None:
+        self.answers: dict[str, httpx2.Response | Exception | dict[str, Any]] = {}
+        self.requests: list[httpx2.Request] = []
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        self.requests.append(request)
+        answer = self.answers[request.url.path.removeprefix("/v2")]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer if isinstance(answer, httpx2.Response) else httpx2.Response(200, json=answer)
+
+    @property
+    def query(self) -> dict[str, str]:
+        """The last request's parameters, without `fields`."""
+        query = dict(self.requests[-1].url.params)
+        del query["fields"]
+        return query
+
+
+@pytest.fixture
+def api(monkeypatch: pytest.MonkeyPatch) -> FakeAPI:
+    fake = FakeAPI()
+    transport = httpx2.MockTransport(fake)
+    monkeypatch.setattr(server, "INaturalist", partial(INaturalist, transport=transport))
+    return fake
+
+
+async def call(tool: str, **arguments: Any) -> CallToolResult:
+    async with Client(server.mcp, raise_exceptions=True) as client:
+        return await client.call_tool(tool, arguments)
+
+
+async def data(tool: str, **arguments: Any) -> dict[str, Any]:
+    result = await call(tool, **arguments)
+    assert not result.is_error, result.content
+    content: dict[str, Any] | None = result.structured_content
+    assert content is not None
+    # The text the model reads and the data an application reads are the same.
+    assert json.loads(result.content[0].text) == content  # type: ignore[union-attr]
+    return content
+
+
+async def error(tool: str, **arguments: Any) -> str:
+    result = await call(tool, **arguments)
+    assert result.is_error
+    return result.content[0].text  # type: ignore[union-attr]
+
+
+async def test_every_tool_is_read_only_and_described() -> None:
+    async with Client(server.mcp) as client:
+        tools = (await client.list_tools()).tools
+    assert {tool.name for tool in tools} == {
+        "search_observations",
+        "get_species_counts",
+        "search_taxa",
+        "get_taxon",
+        "search_places",
+        "get_nearby_places",
+        "search_projects",
+        "get_similar_species",
+        "inaturalist_search",
     }
-    result = _format_project(proj)
-    assert "<p>" not in result
-    assert "..." in result  # truncated after stripping
-    assert len(result) < 500  # reasonable length
+    for tool in tools:
+        assert tool.description
+        assert tool.output_schema
+        assert tool.annotations and tool.annotations.read_only_hint
 
 
-def test_format_species_count_null_default_photo():
-    """default_photo can be explicitly None."""
-    item = {"taxon": {**MOCK_TAXON, "default_photo": None}, "count": 10}
-    result = _format_species_count(item)
-    assert "10 observations" in result
-    assert "Photo:" not in result
+async def test_requests_name_this_server(api: FakeAPI) -> None:
+    api.answers["/taxa/autocomplete"] = page()
+    await data("search_taxa", q="robin")
+    agent = api.requests[0].headers["User-Agent"]
+    assert agent.startswith("inaturalist-mcp/")
+    assert "github.com/cvsouth/inaturalist-mcp" in agent
 
 
-@pytest.mark.asyncio
-async def test_search_observations_place_resolve_error():
-    """API errors during place resolution should propagate, not show 'place not found'."""
-    with mock_api({"error": "Rate limited by iNaturalist. Please wait a moment and try again."}):
-        result = await search_observations(place_name="Australia")
-    assert "Rate limited" in result
-    assert "Could not find" not in result
+async def test_search_observations(api: FakeAPI) -> None:
+    api.answers["/observations"] = page(OBSERVATION, total=1026)
+    result = await data(
+        "search_observations",
+        lat=-42.9,
+        lng=147.3,
+        d1="2026-03-01",
+        d2="2026-03-31",
+        quality_grade="research",
+        iconic_taxa=["Mammalia", "Aves"],
+        page=2,
+        per_page=5,
+    )
+    assert api.query == {
+        "lat": "-42.9",
+        "lng": "147.3",
+        "radius": "10",
+        "d1": "2026-03-01",
+        "d2": "2026-03-31",
+        "quality_grade": "research",
+        "iconic_taxa": "Mammalia,Aves",
+        "page": "2",
+        "per_page": "5",
+    }
+    assert result["total"] == 1026
+    assert result["observations"] == [
+        {
+            "id": 12345,
+            "taxon": {
+                "id": 43236,
+                "name": "Ornithorhynchus anatinus",
+                "common_name": "Platypus",
+                "rank": "species",
+            },
+            "observer": "naturelover",
+            "observed_on": "2026-03-15",
+            "place": "Hobart",
+            "location": "-42.89,147.29",
+            "quality_grade": "research",
+            "photo_url": "https://example.com/photos/1/medium.jpg",
+            "url": "https://www.inaturalist.org/observations/12345",
+        }
+    ]
 
 
-@pytest.mark.asyncio
-async def test_search_observations_taxon_resolve_error():
-    """API errors during taxon resolution should propagate, not show 'taxon not found'."""
-    with mock_api({"error": "Network error connecting to iNaturalist: connection refused"}):
-        result = await search_observations(taxon_name="Platypus")
-    assert "Network error" in result
-    assert "Could not find" not in result
+async def test_unidentified_observation_without_a_photo(api: FakeAPI) -> None:
+    api.answers["/observations"] = page({"id": 1, "taxon": None, "photos": []})
+    [observation] = (await data("search_observations"))["observations"]
+    assert observation["taxon"] is None
+    assert observation["photo_url"] is None
 
 
-@pytest.mark.asyncio
-async def test_get_species_counts_place_resolve_error():
-    """API errors during place resolution in species counts should propagate."""
-    with mock_api({"error": "Rate limited by iNaturalist. Please wait a moment and try again."}):
-        result = await get_species_counts(place_name="Australia")
-    assert "Rate limited" in result
+@pytest.mark.parametrize("tool", ["search_observations", "get_species_counts"])
+async def test_names_are_matched_and_reported(api: FakeAPI, tool: str) -> None:
+    api.answers["/search"] = page({"type": "place", "place": TASMANIA})
+    api.answers["/taxa/autocomplete"] = page(PLATYPUS)
+    api.answers["/observations"] = api.answers["/observations/species_counts"] = page()
+    result = await data(tool, place_name="tasmania", taxon_name="platypus")
+    assert result["matched_place"] == {"id": 6829, "name": "Tasmania, AU"}
+    assert result["matched_taxon"]["name"] == "Ornithorhynchus anatinus"
+    assert api.query["place_id"] == "6829"
+    assert api.query["taxon_id"] == "43236"
 
 
-def test_format_taxon_detailed_null_default_photo():
-    """default_photo can be explicitly None in detailed view."""
-    taxon = {**MOCK_TAXON, "default_photo": None}
-    result = _format_taxon(taxon, detailed=True)
-    assert "Platypus" in result
-    assert "Photo:" not in result
+async def test_ids_are_used_over_names(api: FakeAPI) -> None:
+    api.answers["/observations"] = page()
+    result = await data(
+        "search_observations", place_name="x", place_id=1, taxon_name="y", taxon_id=2
+    )
+    assert len(api.requests) == 1
+    assert api.query["place_id"] == "1"
+    assert api.query["taxon_id"] == "2"
+    assert result["matched_place"] is None
+
+
+async def test_names_that_match_nothing(api: FakeAPI) -> None:
+    api.answers["/search"] = api.answers["/taxa/autocomplete"] = page()
+    assert "No place matches 'zzz'" in await error("search_observations", place_name="zzz")
+    assert "matches 'zzz'" in await error("get_species_counts", taxon_name="zzz")
+
+
+async def test_species_counts(api: FakeAPI) -> None:
+    api.answers["/observations/species_counts"] = page({"count": 8, "taxon": PLATYPUS}, total=275)
+    result = await data("get_species_counts", place_id=1)
+    assert result["total"] == 275
+    [species] = result["species"]
+    assert species["count"] == 8
+    assert species["taxon"]["url"] == "https://www.inaturalist.org/taxa/43236"
+    assert species["taxon"]["photo_url"] == "https://example.com/platypus/medium.jpg"
+
+
+async def test_search_taxa(api: FakeAPI) -> None:
+    api.answers["/taxa/autocomplete"] = page(PLATYPUS)
+    result = await data("search_taxa", q="platypus", is_active=True, rank="species")
+    assert api.query == {
+        "q": "platypus",
+        "is_active": "true",
+        "rank": "species",
+        "per_page": "10",
+    }
+    assert result["taxa"][0]["common_name"] == "Platypus"
+
+
+async def test_get_taxon(api: FakeAPI) -> None:
+    api.answers["/taxa/43236"] = page(
+        {
+            **PLATYPUS,
+            "is_active": True,
+            "extinct": False,
+            "wikipedia_summary": "The <b>platypus</b> is a mammal &amp; lays eggs. "
+            + "Long. " * 200,
+            "wikipedia_url": "https://en.wikipedia.org/wiki/Platypus",
+            "ancestors": [{"id": 1, "name": "Animalia", "rank": "kingdom"}],
+            "conservation_statuses": [
+                {"status": "NT", "status_name": "near threatened", "authority": "IUCN Red List"},
+                {"status": "EN", "place": {"display_name": "South Australia, AU"}},
+            ],
+        }
+    )
+    result = await data("get_taxon", taxon_id=43236)
+    assert [a["name"] for a in result["ancestors"]] == ["Animalia"]
+    assert result["conservation_statuses"] == [
+        {"status": "near threatened", "authority": "IUCN Red List", "place": None},
+        {"status": "EN", "authority": None, "place": "South Australia, AU"},
+    ]
+    assert result["summary"].startswith("The platypus is a mammal & lays eggs.")
+    assert len(result["summary"]) <= 600
+
+
+async def test_search_places(api: FakeAPI) -> None:
+    api.answers["/search"] = page({"type": "place", "place": TASMANIA})
+    result = await data("search_places", q="tasmania")
+    assert api.query == {"q": "tasmania", "sources": "places", "per_page": "10"}
+    assert result["places"] == [
+        {
+            "id": 6829,
+            "name": "Tasmania, AU",
+            "bounds": {"south": -43.7, "west": 143.8, "north": -39.2, "east": 148.5},
+        }
+    ]
+
+
+async def test_nearby_places_stay_on_the_map(api: FakeAPI) -> None:
+    place = {"id": 1, "display_name": "Somewhere", "bounding_box_geojson": None}
+    api.answers["/places/nearby"] = {"results": {"standard": [place, place], "community": []}}
+    result = await data("get_nearby_places", lat=89.9, lng=-179.9, per_page=1)
+    assert api.query == {
+        "nelat": "90",
+        "nelng": "-179.4",
+        "swlat": "89.4",
+        "swlng": "-180",
+        "per_page": "1",
+    }
+    assert result == {
+        "standard": [{"id": 1, "name": "Somewhere", "bounds": None}],
+        "community": [],
+    }
+
+
+async def test_search_projects(api: FakeAPI) -> None:
+    project = {"id": 9, "title": "Bird count", "slug": "bird-count", "description": "<p>Count</p>"}
+    api.answers["/projects"] = page(project)
+    result = await data("search_projects", q="birds")
+    assert api.query == {"q": "birds", "per_page": "10"}
+    assert result["projects"] == [
+        {
+            "id": 9,
+            "title": "Bird count",
+            "description": "Count",
+            "url": "https://www.inaturalist.org/projects/bird-count",
+        }
+    ]
+
+
+async def test_similar_species(api: FakeAPI) -> None:
+    api.answers["/identifications/similar_species"] = page({"count": 4, "taxon": PLATYPUS})
+    result = await data("get_similar_species", taxon_id=1, place_id=2)
+    assert api.query == {"taxon_id": "1", "place_id": "2"}
+    assert result["species"][0]["count"] == 4
+
+
+async def test_search_everything(api: FakeAPI) -> None:
+    api.answers["/search"] = page(
+        {"type": "taxon", "taxon": PLATYPUS},
+        {"type": "place", "place": TASMANIA},
+        {"type": "project", "project": {"id": 9, "title": "Bird count", "slug": "bird-count"}},
+        {"type": "user", "user": {"id": 3, "login": "naturelover", "observations_count": 7}},
+    )
+    result = await data("inaturalist_search", q="x", sources=["taxa", "users"])
+    assert api.query["sources"] == "taxa,users"
+    assert [(r["type"], r["name"], r["url"].split("org/")[1]) for r in result["results"]] == [
+        ("taxon", "Ornithorhynchus anatinus", "taxa/43236"),
+        ("place", "Tasmania, AU", "places/6829"),
+        ("project", "Bird count", "projects/bird-count"),
+        ("user", "naturelover", "people/naturelover"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("answer", "message"),
+    [
+        (httpx2.Response(404, json=page()), "nothing with that ID"),
+        (httpx2.Response(429), "Wait a minute"),
+        (
+            httpx2.Response(422, json={"errors": [{"path": "id.0", "message": "must be integer"}]}),
+            "(422): id.0 must be integer",
+        ),
+        (httpx2.Response(503, text="<html>"), "(503)."),
+        (httpx2.ReadTimeout("slow"), "took too long"),
+        (httpx2.ConnectError("no route"), "Could not reach iNaturalist (ConnectError)"),
+    ],
+)
+async def test_api_failures_are_tool_errors(
+    api: FakeAPI, answer: httpx2.Response | Exception, message: str
+) -> None:
+    api.answers["/taxa/1"] = answer
+    assert message in await error("get_taxon", taxon_id=1)
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "message"),
+    [
+        ("search_observations", {"lat": 54.0}, "both lat and lng"),
+        ("search_projects", {"lng": -2.8}, "both lat and lng"),
+        ("search_observations", {"d1": "last week"}, "valid date"),
+        ("search_observations", {"lat": 91, "lng": 0}, "less than or equal to 90"),
+        ("search_observations", {"per_page": 201}, "less than or equal to 200"),
+        ("search_observations", {"quality_grade": "good"}, "'research'"),
+        ("search_taxa", {"q": ""}, "at least 1 character"),
+    ],
+)
+async def test_bad_arguments_never_reach_the_api(
+    api: FakeAPI, tool: str, arguments: dict[str, Any], message: str
+) -> None:
+    assert message in await error(tool, **arguments)
+    assert api.requests == []
